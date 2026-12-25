@@ -47,7 +47,7 @@ The default Sona terminal sends Shift+1 through Shift+6 as punctuation. In Codex
 
 ## Sona update package
 
-Sona enables the integration by default through the `sona.codexAccess.enable` NixOS option.
+Sona enables the integration by default through the `sona.codexAccess.enable` NixOS option. The option `sona.codexAccess.codex` says which Codex it stands in front of. Sona sets it to its own, which is newer than NixOS's.
 
 The app server started by the integration uses its own speech routing so Sona’s existing completion notification does not repeat the same reply. Linda receives announcements through Sona’s existing speech socket. If that connection is unavailable, Speech Dispatcher handles announcements, and GTK exposes the two dialogs to the desktop screen reader.
 
