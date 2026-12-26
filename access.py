@@ -27,6 +27,10 @@ XTERM_MODIFIED_KEY = re.compile(rb"\x1b\[27;([0-9]+);([0-9]+)~")
 QUOTE_KEY = re.compile(rb"\x1b\[(?:93;5(?::1)?u|27;5;93~)")
 DOUBLE_PRESS_SECONDS = .4
 OUTPUT_LIMIT = 12000
+# Our first question to the server (answers). For so many seconds the terminal
+# is held back for its answer, and after so many that is said.
+READY = "sona-ready"
+SERVER_LIMIT, STILL_STARTING = 120, 5
 COMMANDS = set("exec e review login logout mcp plugin app-server remote-control completion update doctor sandbox debug apply queue archive delete migrate-rollouts migrate-nfs-db unarchive cloud exec-server features help".split())
 ATTACH_IMAGES = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 
@@ -174,6 +178,7 @@ class Access:
         self.calls = {}
         self.next_id = 0
         self.writer = None
+        self.server = None      # started, and not yet joined to the terminal
         self.dialog = None
         self.speaker = None
         self.speech_lock = asyncio.Lock()
@@ -316,6 +321,8 @@ class Access:
 
     def from_server(self, message):
         ident = message.get("id")
+        if ident == READY:
+            return False
         if ident in self.awaiting and "method" not in message:
             future = self.awaiting.pop(ident)
             if not future.done():
@@ -873,10 +880,7 @@ class Access:
         if self.writer is not None:
             await websocket.close(code=1013, reason="Codex terminal already connected")
             return
-        process = await asyncio.create_subprocess_exec(
-            self.binary, "app-server", *server_options, "-c", "notify=[]",
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            limit=32 * 1024 * 1024)
+        process, self.server = self.server or await start_server(self.binary, server_options), None
         self.writer = process.stdin
 
         async def terminal_to_server():
@@ -900,17 +904,54 @@ class Access:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             self.writer = None
-            if process.returncode is None:
-                process.stdin.close()
-                try:
-                    await asyncio.wait_for(process.wait(), 3)
-                except TimeoutError:
-                    process.terminate()
-                    try:
-                        await asyncio.wait_for(process.wait(), 2)
-                    except TimeoutError:
-                        process.kill()
-                        await process.wait()
+            await stop_server(process)
+
+
+async def start_server(binary, options):
+    return await asyncio.create_subprocess_exec(
+        binary, "app-server", *options, "-c", "notify=[]",
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        limit=32 * 1024 * 1024)
+
+
+async def stop_server(process):
+    if process.returncode is None:
+        process.stdin.close()
+        try:
+            await asyncio.wait_for(process.wait(), 3)
+        except TimeoutError:
+            process.terminate()
+            try:
+                await asyncio.wait_for(process.wait(), 2)
+            except TimeoutError:
+                process.kill()
+                await process.wait()
+
+
+async def answers(process):
+    """Returns when the server answers, or has ended.
+
+    At its very first start it writes its databases, and waits for the disk
+    some forty times. While an update keeps the disk busy, that takes longer
+    than the terminal waits for its greeting (ten seconds), and Codex ended
+    with "timed out waiting for initialize response". So the terminal comes
+    after the server. A question before the greeting is refused ("Not
+    initialized"). It changes nothing, and says that the server is there."""
+    async def refused():
+        async for line in process.stdout:
+            if json.loads(line).get("id") == READY:
+                return
+
+    question = {"id": READY, "method": "thread/loaded/list", "params": {}}
+    process.stdin.write(json.dumps(question).encode() + b"\n")
+    waiting = asyncio.create_task(refused())
+    try:
+        if not (await asyncio.wait([waiting], timeout=STILL_STARTING))[0]:
+            print("Codex is still starting. This takes a while when the computer is busy.", flush=True)
+            await asyncio.wait([waiting], timeout=SERVER_LIMIT)
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
 
 
 def write_all(fd, data):
@@ -919,13 +960,23 @@ def write_all(fd, data):
 
 
 async def terminal(binary, args, access):
+    options = server_options(args)
+    access.server = await start_server(binary, options)
+    try:
+        await answers(access.server)
+        return await joined_terminal(binary, args, access, options)
+    finally:
+        if access.server:
+            await stop_server(access.server)
+
+
+async def joined_terminal(binary, args, access, options):
     from websockets.asyncio.server import unix_serve
 
     loop = asyncio.get_running_loop()
     old_mode = termios.tcgetattr(0)
     with tempfile.TemporaryDirectory(prefix="sona-codex-") as directory:
         socket = str(Path(directory) / "rpc")
-        options = server_options(args)
         async with unix_serve(lambda ws: access.proxy(ws, options), socket, max_size=32 * 1024 * 1024):
             size = fcntl.ioctl(1, termios.TIOCGWINSZ, bytes(8))
             pid, master = pty.fork()
@@ -1038,6 +1089,8 @@ def main():
         os.execv(binary, [binary, *args])
     try:
         return asyncio.run(terminal(binary, args, Access(binary)))
+    except KeyboardInterrupt:       # while the server was still starting
+        return 130
     except PermissionError as error:
         sys.exit(f"Sona Codex could not open its private socket: {error}. "
                  "Run from a regular Sona terminal or set SONA_CODEX_ACCESS=0 for standard Codex.")

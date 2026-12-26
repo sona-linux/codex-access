@@ -51,4 +51,6 @@ Sona enables the integration by default through the `sona.codexAccess.enable` Ni
 
 The app server started by the integration uses its own speech routing so Sona’s existing completion notification does not repeat the same reply. Linda receives announcements through Sona’s existing speech socket. If that connection is unavailable, Speech Dispatcher handles announcements, and GTK exposes the two dialogs to the desktop screen reader.
 
-Run `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_access` for keyboard and event fixtures. A desktop test with Linda or Orca is needed for live speech, focus order, and file selection.
+The app server starts first, and the terminal opens when it answers. At the very first start Codex writes its databases, which can take longer than its terminal waits when an update keeps the disk busy. After five seconds the terminal says “Codex is still starting.”
+
+Run `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_access` for keyboard, event, and start fixtures. A desktop test with Linda or Orca is needed for live speech, focus order, and file selection.
