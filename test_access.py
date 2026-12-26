@@ -1,9 +1,120 @@
 """Run with python3 -m unittest -v test_access."""
 
 import asyncio
+import os
+from pathlib import Path
+import pty
+import select
+import sys
+import tempfile
+import time
 import unittest
 
 from access import Access, Keys, PASTE_END, PASTE_START
+
+
+# A stand-in for Codex: its server, which takes a while to start, and its
+# terminal, which waits one second for the answer to its greeting.
+CODEX = """#!%s
+import json, os, signal, sys, time
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+if sys.argv[1] == "app-server":
+    with open(os.environ["FAKE_PID"], "w") as f:
+        f.write(str(os.getpid()))
+    how, early = os.environ["FAKE_SERVER"], None
+    if how == "ends":
+        sys.exit("The server can't start.")
+    time.sleep(1.5 if how == "slow" else 60 if how == "stuck" else 0)
+    greeted = False
+    for line in sys.stdin:
+        m = json.loads(line)
+        if m["method"] == "initialize":
+            if early:       # late, but all the same
+                print(json.dumps({"id": early, "error": {"message": "Not initialized"}}), flush=True)
+            print(json.dumps({"id": m["id"], "result": {"welcome": True}}), flush=True)
+            greeted = True
+        elif not greeted and how == "silent":
+            early = m["id"]
+        elif not greeted:
+            print(json.dumps({"id": m["id"], "error": {"message": "Not initialized"}}), flush=True)
+else:
+    from websockets.exceptions import ConnectionClosed
+    from websockets.sync.client import unix_connect
+    with unix_connect(sys.argv[2].removeprefix("unix://")) as server:
+        server.send(json.dumps({"id": 0, "method": "initialize", "params": {}}))
+        try:
+            print("TERMINAL HEARD", server.recv(timeout=1), "AND", sys.argv[3:])
+        except TimeoutError:
+            sys.exit("TERMINAL timed out")
+        except ConnectionClosed:
+            sys.exit("TERMINAL closed")
+""" % sys.executable
+
+
+class StartTests(unittest.TestCase):
+    """The terminal opens when the server is there."""
+
+    def start(self, how, still_starting=5, limit=120, keys=None):
+        """(exit status, what the terminal showed) of "codex hello"."""
+        with tempfile.TemporaryDirectory() as folder:
+            codex, pid_file = Path(folder, "codex"), Path(folder, "pid")
+            codex.write_text(CODEX)
+            codex.chmod(0o755)
+            began = f"import sys, access; access.STILL_STARTING, access.SERVER_LIMIT = {still_starting}, {limit}; " \
+                    "sys.exit(access.main())"
+            env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+            env.update(SONA_CODEX_BIN=str(codex), FAKE_SERVER=how, FAKE_PID=str(pid_file), XDG_RUNTIME_DIR=folder,
+                       PATH=folder)     # (with no spd-say)
+            pid, terminal = pty.fork()
+            if pid == 0:
+                os.execve(sys.executable, [sys.executable, "-c", began, "hello"], env)
+            shown, until = b"", time.monotonic() + 30
+            while time.monotonic() < until:
+                if not select.select([terminal], [], [], 1)[0]:
+                    continue
+                try:
+                    piece = os.read(terminal, 65536)
+                except OSError:
+                    break
+                if not piece:
+                    break
+                shown += piece
+                if keys and b"still starting" in shown:
+                    os.write(terminal, keys)
+                    keys = None
+            os.close(terminal)
+            status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+            with self.assertRaises(ProcessLookupError, msg="the server is still there"):
+                os.kill(int(pid_file.read_text()), 0)
+            return status, shown.decode()
+
+    def test_a_slow_start_is_waited_for(self):
+        status, shown = self.start("slow")
+        self.assertEqual(status, 0, shown)
+        self.assertIn('TERMINAL HEARD {"id": 0, "result": {"welcome": true}} AND [\'hello\']', shown)
+        self.assertNotIn("still starting", shown)
+
+    def test_a_long_wait_is_said(self):
+        status, shown = self.start("slow", still_starting=.3)
+        self.assertEqual(status, 0, shown)
+        self.assertIn("Codex is still starting.", shown)
+
+    def test_a_server_that_does_not_answer_early_is_greeted_all_the_same(self):
+        status, shown = self.start("silent", still_starting=.1, limit=.2)
+        self.assertEqual(status, 0, shown)
+        self.assertIn('TERMINAL HEARD {"id": 0, "result"', shown)   # and not the late answer to our question
+
+    def test_a_server_that_ends_is_not_waited_for(self):
+        began = time.monotonic()
+        status, shown = self.start("ends")
+        self.assertEqual(status, 1, shown)
+        self.assertIn("The server can't start.", shown)
+        self.assertLess(time.monotonic() - began, 5)
+
+    def test_control_c_ends_the_wait(self):
+        status, shown = self.start("stuck", still_starting=.2, keys=b"\x03")
+        self.assertEqual(status, 130, shown)
+        self.assertNotIn("Traceback", shown)
 
 
 class KeyboardTests(unittest.TestCase):
